@@ -1,17 +1,5 @@
 package me.ash.reader.ui.page.home.reading
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.VisibilityThreshold
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,11 +23,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.ash.reader.R
 import me.ash.reader.infrastructure.android.TextToSpeechManager
@@ -53,8 +41,7 @@ import me.ash.reader.ui.ext.showToast
 import me.ash.reader.ui.page.home.reading.tts.TtsButton
 import kotlin.math.abs
 
-private const val UPWARD = 1
-private const val DOWNWARD = -1
+private const val ArticleSwitchSettleMillis = 180L
 
 @OptIn(
     ExperimentalFoundationApi::class, ExperimentalMaterialApi::class
@@ -74,6 +61,8 @@ fun ReadingPage(
 
     var isReaderScrollingDown by remember { mutableStateOf(false) }
     var showFullScreenImageViewer by remember { mutableStateOf(false) }
+    var articleSwitchLocked by remember { mutableStateOf(false) }
+    var articleSwitchGeneration by remember { mutableStateOf(0) }
 
     var currentImageData by remember { mutableStateOf(ImageData()) }
 
@@ -90,6 +79,21 @@ fun ReadingPage(
     LaunchedEffect(readerState.listIndex) {
         readerState.listIndex?.let {
             navController.previousBackStackEntry?.savedStateHandle?.set("articleIndex", it)
+        }
+    }
+
+    LaunchedEffect(
+        articleSwitchLocked,
+        readerState.articleId,
+        readerState.content,
+        articleSwitchGeneration
+    ) {
+        if (articleSwitchLocked) {
+            val generation = articleSwitchGeneration
+            delay(ArticleSwitchSettleMillis)
+            if (articleSwitchLocked && articleSwitchGeneration == generation) {
+                articleSwitchLocked = false
+            }
         }
     }
 
@@ -117,130 +121,115 @@ fun ReadingPage(
                 val isNextArticleAvailable = readerState.nextArticle != null
                 val isPreviousArticleAvailable = readerState.previousArticle != null
 
-
                 if (readerState.articleId != null) {
-                    // Content
-                    AnimatedContent(
-                        targetState = readerState,
-                        transitionSpec = {
-                            val direction = when {
-                                initialState.nextArticle?.articleId == targetState.articleId -> UPWARD
-                                initialState.previousArticle?.articleId == targetState.articleId -> DOWNWARD
-                                initialState.articleId == targetState.articleId -> {
-                                    when (targetState.content) {
-                                        is ReaderState.Description -> DOWNWARD
-                                        else -> UPWARD
+                    readerState.run {
+                        val articleContentKey = Triple(articleId, content, articleSwitchGeneration)
+                        val canLoadNextByPull =
+                            isNextArticleAvailable && !articleSwitchLocked
+                        val canLoadPreviousByPull =
+                            isPreviousArticleAvailable && !articleSwitchLocked
+                        val state =
+                            rememberPullToLoadState(
+                                key = articleContentKey,
+                                onLoadNext = if (canLoadNextByPull) {
+                                    {
+                                        articleSwitchLocked = true
+                                        articleSwitchGeneration += 1
+                                        if (!readingViewModel.loadNext()) {
+                                            articleSwitchLocked = false
+                                        }
                                     }
-                                }
-
-                                else -> UPWARD
-                            }
-                            val exit = 100
-                            val enter = exit * 2
-                            (slideInVertically(
-                                initialOffsetY = { (it * 0.2f * direction).toInt() },
-                                animationSpec = spring(
-                                    dampingRatio = .9f,
-                                    stiffness = Spring.StiffnessLow,
-                                    visibilityThreshold = IntOffset.VisibilityThreshold
-                                )
-                            ) + fadeIn(
-                                tween(
-                                    delayMillis = exit,
-                                    durationMillis = enter,
-                                    easing = LinearOutSlowInEasing
-                                )
-                            )) togetherWith (slideOutVertically(
-                                targetOffsetY = { (it * -0.2f * direction).toInt() },
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = Spring.StiffnessLow,
-                                    visibilityThreshold = IntOffset.VisibilityThreshold
-                                )
-                            ) + fadeOut(
-                                tween(durationMillis = exit, easing = FastOutLinearInEasing)
-                            ))
-                        }, label = ""
-                    ) {
-
-                        remember { it }.run {
-                            val state =
-                                rememberPullToLoadState(
-                                    key = content,
-                                    onLoadNext = if (isNextArticleAvailable) {
-                                        { readingViewModel.loadNext() }
-                                    } else null,
-                                    onLoadPrevious = if (isPreviousArticleAvailable) {
-                                        { readingViewModel.loadPrevious() }
-                                    } else null
-                                )
-
-                            val listState = rememberSaveable(
-                                inputs = arrayOf(content),
-                                saver = LazyListState.Saver
-                            ) { LazyListState() }
-
-                            val scrollState = rememberScrollState()
-
-                            val scope = rememberCoroutineScope()
-
-                            LaunchedEffect(bringToTop) {
-                                if (bringToTop) {
-                                    scope.launch {
-                                        if (scrollState.value != 0) {
-                                            scrollState.animateScrollTo(0)
-                                        } else if (listState.firstVisibleItemIndex != 0) {
-                                            listState.animateScrollToItem(0)
+                                } else null,
+                                onLoadPrevious = if (canLoadPreviousByPull) {
+                                    {
+                                        articleSwitchLocked = true
+                                        articleSwitchGeneration += 1
+                                        if (!readingViewModel.loadPrevious()) {
+                                            articleSwitchLocked = false
                                         }
-                                    }.invokeOnCompletion { bringToTop = false }
-                                }
+                                    }
+                                } else null
+                            )
+
+                        val listState = rememberSaveable(
+                            inputs = arrayOf(articleContentKey),
+                            saver = LazyListState.Saver
+                        ) { LazyListState() }
+
+                        val scrollState = rememberScrollState()
+
+                        val scope = rememberCoroutineScope()
+
+                        LaunchedEffect(articleContentKey) {
+                            isReaderScrollingDown = false
+                            if (scrollState.value != 0) {
+                                scrollState.scrollTo(0)
                             }
-
-
-                            showTopDivider = snapshotFlow {
-                                scrollState.value >= 120 || listState.firstVisibleItemIndex != 0
-                            }.collectAsStateValue(initial = false)
-
-                            CompositionLocalProvider(
-                                LocalTextStyle provides LocalTextStyle.current.run {
-                                    merge(lineHeight = if (lineHeight.isSpecified) (lineHeight.value * LocalReadingTextLineHeight.current).sp else TextUnit.Unspecified)
-                                }
+                            if (listState.firstVisibleItemIndex != 0 ||
+                                listState.firstVisibleItemScrollOffset != 0
                             ) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Content(
-                                        modifier = Modifier
-                                            .pullToLoad(
-                                                state = state,
-                                                onScroll = { f ->
-                                                    if (abs(f) > 2f)
-                                                        isReaderScrollingDown = f < 0f
-                                                },
-                                                enabled = isPullToSwitchArticleEnabled
-                                            ),
-                                        contentPadding = paddings,
-                                        content = content.text ?: "",
-                                        feedName = feedName,
-                                        title = title.toString(),
-                                        author = author,
-                                        link = link,
-                                        publishedDate = publishedDate,
-                                        isLoading = content is ReaderState.Loading,
-                                        scrollState = scrollState,
-                                        listState = listState,
-                                        onImageClick = { imgUrl, altText ->
-                                            currentImageData = ImageData(imgUrl, altText)
-                                            showFullScreenImageViewer = true
-                                        }
-                                    )
-                                    PullToLoadIndicator(
-                                        state = state,
-                                        canLoadPrevious = isPreviousArticleAvailable,
-                                        canLoadNext = isNextArticleAvailable
-                                    )
-                                }
+                                listState.scrollToItem(0)
+                            }
+                        }
+
+                        LaunchedEffect(bringToTop) {
+                            if (bringToTop) {
+                                scope.launch {
+                                    if (scrollState.value != 0) {
+                                        scrollState.animateScrollTo(0)
+                                    } else if (listState.firstVisibleItemIndex != 0) {
+                                        listState.animateScrollToItem(0)
+                                    }
+                                }.invokeOnCompletion { bringToTop = false }
+                            }
+                        }
+
+
+                        showTopDivider = snapshotFlow {
+                            scrollState.value >= 120 || listState.firstVisibleItemIndex != 0
+                        }.collectAsStateValue(initial = false)
+
+                        CompositionLocalProvider(
+                            LocalTextStyle provides LocalTextStyle.current.run {
+                                merge(lineHeight = if (lineHeight.isSpecified) (lineHeight.value * LocalReadingTextLineHeight.current).sp else TextUnit.Unspecified)
+                            }
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Content(
+                                    modifier = Modifier
+                                        .pullToLoad(
+                                            state = state,
+                                            onScroll = { f ->
+                                                if (abs(f) > 2f) {
+                                                    isReaderScrollingDown = f < 0f
+                                                }
+                                            },
+                                            enabled = isPullToSwitchArticleEnabled &&
+                                                    !articleSwitchLocked
+                                        ),
+                                    contentPadding = paddings,
+                                    content = content.text ?: "",
+                                    feedName = feedName,
+                                    title = title.toString(),
+                                    author = author,
+                                    link = link,
+                                    publishedDate = publishedDate,
+                                    isLoading = content is ReaderState.Loading,
+                                    scrollState = scrollState,
+                                    listState = listState,
+                                    onImageClick = { imgUrl, altText ->
+                                        currentImageData = ImageData(imgUrl, altText)
+                                        showFullScreenImageViewer = true
+                                    }
+                                )
+                                PullToLoadIndicator(
+                                    state = state,
+                                    canLoadPrevious = canLoadPreviousByPull,
+                                    canLoadNext = canLoadNextByPull
+                                )
                             }
                         }
                     }

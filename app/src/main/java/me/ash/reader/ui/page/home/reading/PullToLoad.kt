@@ -1,6 +1,5 @@
 package me.ash.reader.ui.page.home.reading
 
-
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FloatExponentialDecaySpec
 import androidx.compose.animation.core.Spring
@@ -33,13 +32,12 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import me.ash.reader.ui.page.home.reading.PullToLoadDefaults.ContentOffsetMultiple
 import kotlin.math.abs
 import kotlin.math.sign
-
-private const val TAG = "PullToLoad"
 
 /**
  * A [NestedScrollConnection] that provides scroll events to a hoisted [state].
@@ -50,11 +48,13 @@ private const val TAG = "PullToLoad"
  * And you should manually handle the offset of components
  * with [PullToLoadState.absProgress] or [PullToLoadState.offsetFraction]
  *
- * @param enabled If not enabled, all scroll delta and fling velocity will be ignored.
+ * @param enabled If not enabled, all pull delta and fling velocity will be ignored.
+ * @param trackScroll Whether to report scroll direction through [onScroll].
  * @param onScroll Used for detecting if the reader is scrolling down
  */
 private class ReaderNestedScrollConnection(
     private val enabled: Boolean,
+    private val trackScroll: Boolean,
     private val onPreScroll: (Float) -> Float,
     private val onPostScroll: (Float) -> Float,
     private val onRelease: () -> Unit,
@@ -64,10 +64,13 @@ private class ReaderNestedScrollConnection(
     override fun onPreScroll(
         available: Offset, source: NestedScrollSource
     ): Offset {
-        onScroll?.invoke(available.y)
+        if (trackScroll && available.y != 0f) {
+            onScroll?.invoke(available.y)
+        }
+        if (!enabled || available.y == 0f) {
+            return Offset.Zero
+        }
         return when {
-            !enabled || available.y == 0f -> Offset.Zero
-
             // Scroll down to reduce the progress when the offset is currently pulled up, same for the opposite
             source == NestedScrollSource.UserInput -> {
                 Offset(0f, onPreScroll(available.y))
@@ -90,11 +93,12 @@ private class ReaderNestedScrollConnection(
     }
 
     override suspend fun onPreFling(available: Velocity): Velocity {
-        onRelease()
+        if (enabled) {
+            onRelease()
+        }
         return Velocity.Zero
     }
 }
-
 
 /**
  * Creates a [PullToLoadState] that is remembered across compositions.
@@ -211,10 +215,10 @@ class PullToLoadState internal constructor(
 
     private val threshold get() = _threshold
 
-
     private var offsetPulled by mutableFloatStateOf(0f)
     private var _threshold by mutableFloatStateOf(threshold)
     var isSettled by mutableStateOf(false)
+    private var animationJob: Job? = null
 
     internal fun onPull(pullDelta: Float): Float {
         isSettled = false
@@ -223,11 +227,6 @@ class PullToLoadState internal constructor(
         } else {
             pullDelta
         }
-        /*
-                Log.d(
-                    TAG,
-                    "onPull: currentOffset = $offsetPulled, pullDelta = $pullDelta, consumed = $consumed"
-                )*/
         offsetPulled += consumed
         return consumed
     }
@@ -237,20 +236,21 @@ class PullToLoadState internal constructor(
     }
 
     internal fun onRelease(): Float {
+        val releaseStatus = status
 
-        when (status) {
+        when (releaseStatus) {
             Status.PulledDown -> {
-                onLoadPrevious.value?.let { it() } ?: animateDistanceTo(0f)
-
+                snapDistanceTo(0f)
+                onLoadPrevious.value?.invoke()
             }
 
             Status.PulledUp -> {
-                onLoadNext.value?.let { it() } ?: animateDistanceTo(0f)
+                snapDistanceTo(0f)
+                onLoadNext.value?.invoke()
             }
 
             else -> {
-                // Snap to 0f and hide the indicator
-                animateDistanceTo(0f)
+                snapDistanceTo(0f)
             }
         }
         return 0f
@@ -265,7 +265,8 @@ class PullToLoadState internal constructor(
         velocity: Float = 0f,
         animationSpec: AnimationSpec<Float> = snapAnimationSpec
     ) {
-        animationScope.launch {
+        animationJob?.cancel()
+        val job = animationScope.launch {
             mutatorMutex.mutate {
                 val initialValue = offsetPulled
                 val isAnimateDown = targetValue < initialValue
@@ -284,10 +285,17 @@ class PullToLoadState internal constructor(
                 }
             }
         }
+        animationJob = job
+        job.invokeOnCompletion {
+            if (animationJob === job) {
+                animationJob = null
+            }
+        }
     }
 
     internal fun flingWithVelocity(initialVelocity: Float) {
-        animationScope.launch {
+        animationJob?.cancel()
+        val job = animationScope.launch {
             mutatorMutex.mutate {
                 animateDecay(
                     initialValue = offsetPulled,
@@ -304,7 +312,17 @@ class PullToLoadState internal constructor(
                     }
                 }
             }
-        }.invokeOnCompletion { animateDistanceTo(0f) }
+        }
+        animationJob = job
+        job.invokeOnCompletion { throwable ->
+            val shouldSettle = throwable == null && animationJob === job
+            if (animationJob === job) {
+                animationJob = null
+            }
+            if (shouldSettle) {
+                animateDistanceTo(0f)
+            }
+        }
     }
 
     internal fun setThreshold(threshold: Float) {
@@ -315,6 +333,13 @@ class PullToLoadState internal constructor(
         Status.Idle -> 0f
         Status.PulledDown, Status.PullingDown -> (-absProgress * absProgress / 40 + absProgress) * .5f
         Status.PulledUp, Status.PullingUp -> (absProgress * absProgress / 40 - absProgress) * .5f
+    }
+
+    private fun snapDistanceTo(targetValue: Float) {
+        animationJob?.cancel()
+        animationJob = null
+        offsetPulled = targetValue
+        isSettled = true
     }
 
 }
@@ -350,10 +375,12 @@ fun Modifier.pullToLoad(
     },
     onScroll: ((Float) -> Unit)? = null,
     enabled: Boolean = true,
+    trackScroll: Boolean = true,
 ): Modifier =
     nestedScroll(
         ReaderNestedScrollConnection(
             enabled = enabled,
+            trackScroll = trackScroll,
             onPreScroll = state::onPullBack,
             onPostScroll = state::onPull,
             onRelease = state::onRelease,
@@ -363,5 +390,5 @@ fun Modifier.pullToLoad(
         if (enabled) Modifier.offset {
             IntOffset(x = 0, y = contentOffsetY(state.offsetFraction))
         }
-        else this
+        else Modifier
     )
